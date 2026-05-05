@@ -1,0 +1,98 @@
+name: 'Agentprobe Commerce Readiness Check'
+description: 'Check agentic commerce readiness score via agentprobe. Fails if score falls below threshold.'
+author: '8BitConcepts'
+
+inputs:
+  url:
+    description: 'Seller URL to probe (e.g. bringyour.ai)'
+    required: true
+  min-score:
+    description: 'Minimum passing score (0-95). Default: 70 (AGENT_READY)'
+    required: false
+    default: '70'
+  min-grade:
+    description: 'Minimum passing grade: NOT_READY | PARTIAL | AGENT_READY | CERTIFIED. Overrides min-score if set.'
+    required: false
+    default: ''
+
+outputs:
+  score:
+    description: 'Probe score (0-95)'
+    value: ${{ steps.probe.outputs.score }}
+  grade:
+    description: 'Grade: NOT_READY | PARTIAL | AGENT_READY | CERTIFIED'
+    value: ${{ steps.probe.outputs.grade }}
+  max-score:
+    description: 'Maximum possible score (95)'
+    value: ${{ steps.probe.outputs.max_score }}
+  report-url:
+    description: 'URL to full probe report'
+    value: ${{ steps.probe.outputs.report_url }}
+
+runs:
+  using: composite
+  steps:
+    - name: Run agentprobe
+      id: probe
+      shell: bash
+      run: |
+        URL="${{ inputs.url }}"
+        MIN_SCORE="${{ inputs.min-score }}"
+        MIN_GRADE="${{ inputs.min-grade }}"
+
+        echo "Probing $URL..."
+        RESULT=$(curl -sf "https://agentprobe.fly.dev/api/probe?url=${URL}" 2>&1)
+        if [ $? -ne 0 ]; then
+          echo "::error::agentprobe request failed for $URL"
+          exit 1
+        fi
+
+        SCORE=$(echo "$RESULT" | python3 -c "import sys,json; print(json.load(sys.stdin)['score'])")
+        MAX=$(echo "$RESULT" | python3 -c "import sys,json; print(json.load(sys.stdin)['maxScore'])")
+        GRADE=$(echo "$RESULT" | python3 -c "import sys,json; print(json.load(sys.stdin)['grade'])")
+        REPORT_URL="https://agentprobe.fly.dev/api/probe?url=${URL}"
+
+        echo "score=${SCORE}" >> "$GITHUB_OUTPUT"
+        echo "max_score=${MAX}" >> "$GITHUB_OUTPUT"
+        echo "grade=${GRADE}" >> "$GITHUB_OUTPUT"
+        echo "report_url=${REPORT_URL}" >> "$GITHUB_OUTPUT"
+
+        echo "## Agentprobe Result" >> "$GITHUB_STEP_SUMMARY"
+        echo "| URL | Score | Grade |" >> "$GITHUB_STEP_SUMMARY"
+        echo "|-----|-------|-------|" >> "$GITHUB_STEP_SUMMARY"
+        echo "| $URL | ${SCORE}/${MAX} | ${GRADE} |" >> "$GITHUB_STEP_SUMMARY"
+        echo "" >> "$GITHUB_STEP_SUMMARY"
+        echo "Full report: $REPORT_URL" >> "$GITHUB_STEP_SUMMARY"
+
+        echo "Score: ${SCORE}/${MAX} ($GRADE)"
+
+        # Grade ordering: NOT_READY=0, PARTIAL=1, AGENT_READY=2, CERTIFIED=3
+        grade_rank() {
+          case "$1" in
+            NOT_READY) echo 0 ;;
+            PARTIAL) echo 1 ;;
+            AGENT_READY) echo 2 ;;
+            CERTIFIED) echo 3 ;;
+            *) echo -1 ;;
+          esac
+        }
+
+        if [ -n "$MIN_GRADE" ]; then
+          ACTUAL_RANK=$(grade_rank "$GRADE")
+          REQUIRED_RANK=$(grade_rank "$MIN_GRADE")
+          if [ "$ACTUAL_RANK" -lt "$REQUIRED_RANK" ]; then
+            echo "::error::Agentprobe grade $GRADE is below required $MIN_GRADE for $URL"
+            exit 1
+          fi
+        else
+          if [ "$SCORE" -lt "$MIN_SCORE" ]; then
+            echo "::error::Agentprobe score $SCORE is below minimum $MIN_SCORE for $URL"
+            exit 1
+          fi
+        fi
+
+        echo "✓ Passed agentprobe check ($GRADE, ${SCORE}/${MAX})"
+
+branding:
+  icon: 'check-circle'
+  color: 'green'
